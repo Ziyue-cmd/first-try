@@ -1,0 +1,332 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+  <title>Tank Mini Game (PWA)</title>
+
+  <!-- PWA: Manifest & Icons -->
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" href="./icons/icon-192.png" sizes="192x192" />
+  <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="theme-color" content="#111827" />
+
+  <style>
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: #0b1020; /* 深色背景 */
+      color: #e5e7eb;
+      font-family: -apple-system, BlinkMacSystemFont, Segoe UI, Roboto, Helvetica, Arial, sans-serif;
+      user-select: none;
+      -webkit-user-select: none;
+      touch-action: none;
+    }
+    #wrap {
+      display: grid;
+      place-items: center;
+      height: 100%;
+      gap: 16px;
+      padding: 12px;
+      box-sizing: border-box;
+    }
+    canvas {
+      width: min(96vw, 800px);
+      height: min(72vh, 480px);
+      image-rendering: pixelated;
+      border: 2px solid #334155;
+      border-radius: 12px;
+      background: #0f172a;
+    }
+    .hud {
+      display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+      font-size: 14px; opacity: 0.9;
+    }
+    .btn {
+      padding: 6px 10px; border-radius: 8px; background:#1f2937; color:#e5e7eb; border:1px solid #374151;
+      cursor: pointer;
+    }
+    .btn:active { transform: translateY(1px); }
+    .kbd {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      padding: 2px 6px; border-radius: 6px; border:1px solid #475569; background:#111827;
+    }
+  </style>
+</head>
+<body>
+  <div id="wrap">
+    <div class="hud">
+      <span>Controls: <span class="kbd">W/A/S/D</span> or <span class="kbd">↑/←/↓/→</span> to move, <span class="kbd">Space</span> to fire</span>
+      <button id="installBtn" class="btn" style="display:none;">Install App</button>
+      <span id="status"></span>
+    </div>
+    <canvas id="game" width="800" height="480"></canvas>
+    <div class="hud" id="hud2"></div>
+  </div>
+
+  <script>
+    // --- PWA: Service Worker 注册 ---
+    if ('serviceWorker' in navigator) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('./service-worker.js').catch(console.error);
+      });
+    }
+
+    // --- PWA: A2HS 安装提示（安卓/部分浏览器支持） ---
+    let deferredPrompt = null;
+    const installBtn = document.getElementById('installBtn');
+    window.addEventListener('beforeinstallprompt', (e) => {
+      e.preventDefault();
+      deferredPrompt = e;
+      installBtn.style.display = 'inline-block';
+    });
+    installBtn?.addEventListener('click', async () => {
+      if (!deferredPrompt) return;
+      deferredPrompt.prompt();
+      await deferredPrompt.userChoice;
+      deferredPrompt = null;
+      installBtn.style.display = 'none';
+    });
+
+    // --- 游戏逻辑 ---
+    const canvas = document.getElementById('game');
+    const ctx = canvas.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const hud2 = document.getElementById('hud2');
+
+    const W = canvas.width, H = canvas.height;
+
+    // 玩家坦克
+    const player = {
+      x: W/2, y: H/2, w: 32, h: 32, speed: 2.4,
+      dir: 0, // 朝向角度（弧度）
+      color: '#22d3ee'
+    };
+
+    // 敌人（简单矩形移动）
+    const enemies = [];
+    function spawnEnemy() {
+      const e = {
+        x: Math.random() < 0.5 ? 0 : W - 28,
+        y: Math.random() * (H-28),
+        w: 28, h: 28,
+        vx: (Math.random() * 1.2 + 0.6) * (Math.random() < 0.5 ? 1 : -1),
+        vy: (Math.random() * 1.2 + 0.6) * (Math.random() < 0.5 ? 1 : -1),
+        color: '#f97316',
+        hp: 2
+      };
+      enemies.push(e);
+    }
+    for (let i=0;i<6;i++) spawnEnemy();
+
+    // 子弹
+    const bullets = [];
+    function shoot() {
+      const speed = 5;
+      bullets.push({
+        x: player.x + player.w/2,
+        y: player.y + player.h/2,
+        vx: speed * Math.cos(player.dir),
+        vy: speed * Math.sin(player.dir),
+        r: 3,
+        color: '#a78bfa',
+        life: 120
+      });
+    }
+
+    // 输入
+    const keys = new Set();
+    const keyMap = {
+      'KeyW':'up', 'ArrowUp':'up',
+      'KeyS':'down', 'ArrowDown':'down',
+      'KeyA':'left', 'ArrowLeft':'left',
+      'KeyD':'right', 'ArrowRight':'right',
+      'Space':'fire'
+    };
+    window.addEventListener('keydown', (e) => {
+      const k = keyMap[e.code];
+      if (!k) return;
+      e.preventDefault();
+      keys.add(k);
+      if (k === 'fire' && canFire) {
+        shoot(); canFire = false; fireCooldown = 10;
+      }
+    }, {passive:false});
+    window.addEventListener('keyup', (e) => {
+      const k = keyMap[e.code];
+      if (!k) return;
+      e.preventDefault();
+      keys.delete(k);
+    }, {passive:false});
+
+    // 射击冷却
+    let canFire = true, fireCooldown = 0;
+
+    // 工具
+    function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+    function rectsOverlap(a,b){
+      return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+    }
+
+    // 游戏循环
+    let tick = 0, score = 0, hp = 5, gameOver = false;
+    function update() {
+      if (gameOver) return;
+
+      // 移动
+      let vx = 0, vy = 0;
+      if (keys.has('up')) vy -= 1;
+      if (keys.has('down')) vy += 1;
+      if (keys.has('left')) vx -= 1;
+      if (keys.has('right')) vx += 1;
+
+      if (vx !== 0 || vy !== 0) {
+        const len = Math.hypot(vx, vy);
+        vx /= len; vy /= len;
+        player.x += vx * player.speed;
+        player.y += vy * player.speed;
+        player.dir = Math.atan2(vy, vx);
+      }
+
+      // 边界
+      player.x = clamp(player.x, 0, W - player.w);
+      player.y = clamp(player.y, 0, H - player.h);
+
+      // 子弹
+      for (const b of bullets) {
+        b.x += b.vx;
+        b.y += b.vy;
+        b.life--;
+      }
+      for (let i = bullets.length-1; i>=0; i--) {
+        const b = bullets[i];
+        if (b.life <= 0 || b.x < -10 || b.x > W+10 || b.y < -10 || b.y > H+10) {
+          bullets.splice(i,1);
+        }
+      }
+
+      // 敌人移动与反弹
+      for (const e of enemies) {
+        e.x += e.vx;
+        e.y += e.vy;
+        if (e.x <= 0 || e.x + e.w >= W) e.vx *= -1;
+        if (e.y <= 0 || e.y + e.h >= H) e.vy *= -1;
+      }
+
+      // 碰撞：子弹打敌人
+      for (const e of enemies) {
+        for (let i = bullets.length-1; i>=0; i--) {
+          const b = bullets[i];
+          if (b.x > e.x && b.x < e.x + e.w && b.y > e.y && b.y < e.y + e.h) {
+            bullets.splice(i,1);
+            e.hp -= 1;
+            if (e.hp <= 0) {
+              e.x = Math.random() * (W - e.w);
+              e.y = Math.random() * (H - e.h);
+              e.hp = 2;
+              score += 1;
+            }
+          }
+        }
+      }
+
+      // 敌人与玩家碰撞
+      for (const e of enemies) {
+        if (rectsOverlap({x:player.x,y:player.y,w:player.w,h:player.h}, e)) {
+          hp -= 1;
+          // 把玩家推开
+          player.x = clamp(player.x + (player.x < e.x ? -20 : 20), 0, W-player.w);
+          player.y = clamp(player.y + (player.y < e.y ? -20 : 20), 0, H-player.h);
+        }
+      }
+
+      // 冷却
+      if (!canFire) {
+        fireCooldown--;
+        if (fireCooldown <= 0) canFire = true;
+      }
+
+      // 难度/刷新
+      tick++;
+      if (tick % 600 === 0 && enemies.length < 12) spawnEnemy();
+
+      // 结束
+      if (hp <= 0) gameOver = true;
+    }
+
+    function draw() {
+      ctx.clearRect(0,0,W,H);
+
+      // 背景格子
+      ctx.globalAlpha = 0.25;
+      ctx.strokeStyle = '#1f2937';
+      for (let x=0; x<W; x+=40) { ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
+      for (let y=0; y<H; y+=40) { ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+      ctx.globalAlpha = 1;
+
+      // 玩家（简易小坦克）
+      ctx.fillStyle = player.color;
+      ctx.fillRect(player.x, player.y, player.w, player.h);
+      // 炮管
+      const noseLen = 20;
+      ctx.beginPath();
+      ctx.moveTo(player.x + player.w/2, player.y + player.h/2);
+      ctx.lineTo(
+        player.x + player.w/2 + Math.cos(player.dir)*noseLen,
+        player.y + player.h/2 + Math.sin(player.dir)*noseLen
+      );
+      ctx.strokeStyle = '#67e8f9';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+
+      // 敌人
+      for (const e of enemies) {
+        ctx.fillStyle = e.color;
+        ctx.fillRect(e.x, e.y, e.w, e.h);
+      }
+
+      // 子弹
+      for (const b of bullets) {
+        ctx.beginPath();
+        ctx.arc(b.x, b.y, b.r, 0, Math.PI*2);
+        ctx.fillStyle = b.color;
+        ctx.fill();
+      }
+
+      // HUD
+      statusEl.textContent = gameOver
+        ? 'Game Over — press Space to restart'
+        : `HP: ${hp} | Score: ${score} | Enemies: ${enemies.length}`;
+
+      if (gameOver) {
+        ctx.fillStyle = '#e5e7eb';
+        ctx.font = 'bold 28px system-ui, -apple-system, Segoe UI, Roboto';
+        ctx.textAlign = 'center';
+        ctx.fillText('GAME OVER', W/2, H/2 - 10);
+        ctx.font = '16px system-ui, -apple-system, Segoe UI, Roboto';
+        ctx.fillText('Press Space to restart', W/2, H/2 + 24);
+      }
+    }
+
+    function loop() {
+      update(); draw();
+      requestAnimationFrame(loop);
+    }
+    loop();
+
+    // 重开
+    window.addEventListener('keydown', (e)=>{
+      if (e.code === 'Space' && gameOver) {
+        score = 0; hp = 5; gameOver = false;
+        player.x = W/2; player.y = H/2; player.dir = 0;
+        enemies.length = 0; for (let i=0;i<6;i++) spawnEnemy();
+      }
+    }, {passive:false});
+
+    // iOS 软键盘/滚动避免（可选）
+    hud2.textContent = 'Tip: On iOS, add to Home Screen in Safari for full-screen.';
+  </script>
+</body>
+</html>
